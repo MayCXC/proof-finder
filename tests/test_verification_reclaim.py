@@ -240,6 +240,8 @@ def test_unknown_ownership_does_not_retire_a_long_run(pf_db, pf_pkg, tmp_path):
 
 def test_unsearchable_log_directory_is_unknown_not_dead(pf_pkg, pf_db, tmp_path):
     """`-d` succeeds on a directory this process cannot search; that is not evidence of death."""
+    if getattr(os, "geteuid", lambda: -1)() == 0:
+        pytest.skip("root bypasses chmod 000 directory restrictions")
     store, lean_project, runner_mod = _modules(pf_pkg)
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -254,6 +256,8 @@ def test_unsearchable_log_directory_is_unknown_not_dead(pf_pkg, pf_db, tmp_path)
 
 
 def test_unreadable_pidfile_is_unknown(pf_pkg, tmp_path):
+    if getattr(os, "geteuid", lambda: -1)() == 0:
+        pytest.skip("root bypasses chmod 000 file restrictions")
     _, lean_project, runner_mod = _modules(pf_pkg)
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -289,3 +293,61 @@ def test_vanished_workspace_with_unknown_ownership_is_reclaimed(pf_db, pf_pkg, t
     assert out["status"] == "error", out
     assert "no longer exists" in (out.get("output_tail") or ""), out
     assert store.get_running_verification("p1", db_path=pf_db) is None
+
+
+def test_live_pidfile_survives_narrow_columns_and_long_argv(pf_pkg, tmp_path, monkeypatch):
+    """`ps -ww` must prevent COLUMNS=80 / macOS 80-col truncation from marking long comparator argvs DEAD."""
+    _, lean_project, runner_mod = _modules(pf_pkg)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log_path = logs / "comparator-plain-longargv.log"
+    log_path.write_text("", encoding="utf-8")
+    padding = "x" * 240
+    proc = subprocess.Popen(
+        [sys.executable, "-c", f"import time; _ = {padding!r}; time.sleep(60)", "--", str(log_path)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        Path(f"{log_path}.pid").write_text(str(proc.pid), encoding="utf-8")
+        monkeypatch.setenv("COLUMNS", "80")
+        assert lean_project._is_comparator_alive(_runner(runner_mod, tmp_path), str(log_path)) is True
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_kill_comparator_ignores_reused_pid_with_different_argv(pf_pkg, tmp_path):
+    """A stale pid file pointing at an unrelated reused PID must never kill that process."""
+    _, lean_project, runner_mod = _modules(pf_pkg)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log_path = logs / "comparator-plain-reused.log"
+    log_path.write_text("", encoding="utf-8")
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        Path(f"{log_path}.pid").write_text(str(unrelated.pid), encoding="utf-8")
+        lean_project._kill_comparator(_runner(runner_mod, tmp_path), str(log_path))
+        assert unrelated.poll() is None, "reused PID with unrelated argv was killed"
+    finally:
+        unrelated.kill()
+        unrelated.wait(timeout=10)
+
+
+def test_unsearchable_parent_does_not_mark_workspace_missing(pf_pkg, tmp_path):
+    """An unsearchable parent directory makes workspace existence unknown, not missing."""
+    if getattr(os, "geteuid", lambda: -1)() == 0:
+        pytest.skip("root bypasses chmod 000 directory restrictions")
+    _, lean_project, runner_mod = _modules(pf_pkg)
+    parent = tmp_path / "locked-parent"
+    workspace = parent / "ws"
+    workspace.mkdir(parents=True)
+    parent.chmod(0o000)
+    try:
+        assert lean_project._workspace_missing(_runner(runner_mod, tmp_path), str(workspace)) is False
+    finally:
+        parent.chmod(0o755)

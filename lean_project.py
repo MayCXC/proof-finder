@@ -997,8 +997,8 @@ def _is_comparator_alive(runner: LeanRunner, log_path: str) -> Optional[bool]:
     must not fall back to ``pgrep -f "$log_path"``: the probe's own shell carries the log path
     in its argv, so a crashed run is reported as alive, its verification row stays ``running``
     forever, and every later ``proof_verify`` for that project answers ``already_running``.
-    The pid file is authoritative; an unreachable log directory is "unknown" and the caller
-    decides by age.
+    The pid file is authoritative; an unreachable log directory reports ``None`` ("unknown")
+    so reconciliation leaves the run alone unless the workspace itself is provably gone.
     """
     if not log_path:
         return None
@@ -1029,7 +1029,7 @@ if ! kill -0 "$pid" 2>/dev/null; then
   echo "DEAD"
   exit 0
 fi
-if ! args="$(ps -p "$pid" -o args= 2>/dev/null)"; then
+if ! args="$(ps -ww -p "$pid" -o args= 2>/dev/null)"; then
   echo "UNKNOWN"
   exit 0
 fi
@@ -1079,6 +1079,11 @@ kill_tree() {
 [ -f "$pidfile" ] || exit 0
 p="$(tr -dc '0-9' < "$pidfile" 2>/dev/null)"
 [ -n "$p" ] || exit 0
+args="$(ps -ww -p "$p" -o args= 2>/dev/null || true)"
+case "$args" in
+  *"$log"*) ;;
+  *) exit 0 ;;
+esac
 kill_tree "$p" TERM
 sleep 1
 kill_tree "$p" KILL
@@ -1100,7 +1105,12 @@ def _workspace_missing(runner: LeanRunner, workspace: str) -> bool:
     """
     if not workspace:
         return False
-    script = 'if [ -d "$1" ]; then echo PRESENT; else echo MISSING; fi'
+    script = (
+        'ws="$1"\n'
+        'if [ -d "$ws" ]; then echo PRESENT; exit 0; fi\n'
+        'parent="$(dirname "$ws")"\n'
+        'if [ -d "$parent" ] && [ -x "$parent" ]; then echo MISSING; else echo UNKNOWN; fi\n'
+    )
     try:
         rc, out, _ = runner.run_bash(script, args=[workspace], timeout=10)
     except Exception:
