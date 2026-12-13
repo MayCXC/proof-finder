@@ -6,8 +6,11 @@ All dynamic arguments pass as argv or stdin, never interpolated into shell strin
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import threading
@@ -15,6 +18,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DEFAULT_LEAN_TOOLCHAIN = "leanprover/lean4:v4.35.0"
@@ -58,6 +63,9 @@ class RunnerConfig:
     default_timeout_seconds: int = 90
     comparator_timeout_seconds: int = 7200
     max_open_docs: int = 4
+    lean_num_threads: int = 0
+    lake_build_args: tuple[str, ...] = ()
+    extra_requires: tuple[dict[str, str], ...] = ()
 
     @property
     def effective_mode(self) -> str:
@@ -65,6 +73,54 @@ class RunnerConfig:
         if m in ("local", "wsl"):
             return m
         return "wsl" if platform.system().lower() == "windows" else "local"
+
+
+def _parse_arg_tuple(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(x).strip() for x in raw if str(x).strip())
+    text = str(raw).strip()
+    if not text:
+        return ()
+    posix = os.name != "nt"
+    try:
+        tokens = shlex.split(text, posix=posix)
+    except ValueError as exc:
+        logger.warning("Ignoring malformed lake_build_args %r: %s", text, exc)
+        return ()
+    if not posix:
+        tokens = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"') else tok
+            for tok in tokens
+        ]
+    return tuple(tokens)
+
+
+def _parse_extra_requires(raw: Any) -> tuple[dict[str, str], ...]:
+    if raw is None or raw == "":
+        return ()
+    items = raw
+    if isinstance(raw, str):
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            logger.warning("Ignoring malformed extra_requires JSON: %s", exc)
+            return ()
+    if not isinstance(items, (list, tuple)):
+        logger.warning("Ignoring non-list extra_requires setting (got %s).", type(items).__name__)
+        return ()
+    parsed: list[dict[str, str]] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            logger.warning("Ignoring non-dict entry in extra_requires setting (got %s).", type(entry).__name__)
+            continue
+        clean = {str(k).strip(): str(v).strip() for k, v in entry.items() if v is not None and str(v).strip()}
+        if clean.get("name") and (clean.get("path") or clean.get("git")):
+            parsed.append(clean)
+        else:
+            logger.warning("Ignoring incomplete entry in extra_requires setting: %r", entry)
+    return tuple(parsed)
 
 
 def load_runner_config() -> RunnerConfig:
@@ -97,6 +153,24 @@ def load_runner_config() -> RunnerConfig:
     except (TypeError, ValueError):
         max_open_docs = 4
 
+    raw_threads = os.environ.get("PROOF_FINDER_LEAN_NUM_THREADS")
+    if raw_threads is None:
+        raw_threads = settings.get("lean_num_threads")
+    try:
+        lean_num_threads = max(0, int(raw_threads)) if raw_threads is not None and str(raw_threads).strip() else 0
+    except (TypeError, ValueError):
+        lean_num_threads = 0
+
+    raw_build_args = os.environ.get("PROOF_FINDER_LAKE_BUILD_ARGS")
+    if raw_build_args is None:
+        raw_build_args = settings.get("lake_build_args")
+    lake_build_args = _parse_arg_tuple(raw_build_args)
+
+    raw_extra_reqs = os.environ.get("PROOF_FINDER_EXTRA_REQUIRES")
+    if raw_extra_reqs is None:
+        raw_extra_reqs = settings.get("extra_requires")
+    extra_requires = _parse_extra_requires(raw_extra_reqs)
+
     return RunnerConfig(
         mode=str(os.environ.get("PROOF_FINDER_RUNNER_MODE") or settings.get("runner_mode") or "auto"),
         wsl_distro=wsl_distro,
@@ -118,6 +192,9 @@ def load_runner_config() -> RunnerConfig:
         default_timeout_seconds=int(settings.get("default_timeout_seconds") or 90),
         comparator_timeout_seconds=int(settings.get("comparator_timeout_seconds") or 7200),
         max_open_docs=max_open_docs,
+        lean_num_threads=lean_num_threads,
+        lake_build_args=lake_build_args,
+        extra_requires=extra_requires,
     )
 
 
@@ -137,6 +214,12 @@ class LeanRunner:
             return cmd + args
         return ["bash", "-c", script, "_"] + args
 
+    def _env_preamble(self) -> str:
+        lines = ['export PATH="$HOME/.elan/bin:$PATH"']
+        if int(getattr(self.config, "lean_num_threads", 0) or 0) > 0:
+            lines.append(f"export LEAN_NUM_THREADS={int(self.config.lean_num_threads)}")
+        return "\n".join(lines) + "\n"
+
     def run_bash(
         self,
         script: str,
@@ -147,7 +230,7 @@ class LeanRunner:
         timeout: int = 120,
     ) -> tuple[int, str, str]:
         """Run a fixed bash snippet with positional args ($1, $2, ...) and optional cwd."""
-        preamble = 'export PATH="$HOME/.elan/bin:$PATH"\n'
+        preamble = self._env_preamble()
         if cwd:
             preamble += 'cd "$1" || exit 127\nshift\n'
             full_args = [cwd] + list(args or [])
@@ -178,7 +261,7 @@ class LeanRunner:
         cwd: Optional[str] = None,
     ) -> int:
         """Spawn a detached background bash process that survives parent CLI exit (Windows+WSL & POSIX)."""
-        preamble = 'export PATH="$HOME/.elan/bin:$PATH"\n'
+        preamble = self._env_preamble()
         if cwd:
             preamble += 'cd "$1" || exit 127\nshift\n'
             full_args = [cwd] + list(args or [])
@@ -214,7 +297,7 @@ class LeanRunner:
         cwd: Optional[str] = None,
     ) -> subprocess.Popen[bytes]:
         """Spawn a long-lived process (such as ``lake env lean --server``) with binary pipes."""
-        preamble = 'export PATH="$HOME/.elan/bin:$PATH"\n'
+        preamble = self._env_preamble()
         if cwd:
             preamble += 'cd "$1" || exit 127\nshift\n'
             full_args = [cwd] + list(args or [])
