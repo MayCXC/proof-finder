@@ -587,10 +587,11 @@ def _handle_decompose(args: dict[str, Any], **kwargs: Any) -> str:
 
 def _handle_submit_lemma(args: dict[str, Any], **kwargs: Any) -> str:
     try:
+        raw_code = args.get("code")
         res = submit_lemma(
             project_id=str(args["project_id"]).strip(),
             lemma_ref=str(args["lemma"]).strip(),
-            code=str(args["code"]),
+            code=str(raw_code) if raw_code is not None else None,
             module_path=args.get("module_path"),
             worker_id=str(args.get("worker_id") or kwargs.get("task_id") or ""),
         )
@@ -664,12 +665,13 @@ def _handle_compile_blueprint(args: dict[str, Any], **kwargs: Any) -> str:
 def _handle_submit_disproof(args: dict[str, Any], **kwargs: Any) -> str:
     try:
         pid = str(args["project_id"]).strip()
-        code = str(args["code"])
+        raw_code = args.get("code")
+        code = str(raw_code) if raw_code is not None else None
         disproof_theorem = str(args["disproof_theorem"]).strip()
         target_theorem = str(args.get("target_theorem") or "").strip()
         witness_summary = str(args.get("witness_summary") or "").strip()
         module_path = str(args.get("module_path") or "src/Lemmas/Disproof.lean").strip()
-        worker_id = str(args.get("worker_id") or "").strip()
+        worker_id = str(args.get("worker_id") or kwargs.get("task_id") or "").strip()
         res = submit_disproof(
             project_id=pid,
             code=code,
@@ -977,18 +979,21 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
         {
             "name": "proof_submit_lemma",
             "description": (
-                "Write a completed Lean proof under src/, run `lake build` and `#print axioms`, reject any `sorryAx` "
-                "or non-standard axiom, and promote the lemma to `proved` in the ledger."
+                "Write (or read from disk when `code` is omitted) a completed Lean proof under src/, run `lake build` "
+                "and `#print axioms`, reject any `sorryAx` or non-standard axiom, and promote the lemma to `proved` in the ledger."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "project_id": {"type": "string", "description": "Project slug."},
                     "lemma": {"type": "string", "description": "Lemma id or declaration name."},
-                    "code": {"type": "string", "description": "Complete Lean module source proving the lemma without sorry."},
+                    "code": {
+                        "type": "string",
+                        "description": "Complete Lean module source proving the lemma without sorry (reads module_path from disk if omitted).",
+                    },
                     "module_path": {"type": "string", "description": "Optional path under src/*.lean (defaults to the lemma's module_path)."},
                 },
-                "required": ["project_id", "lemma", "code"],
+                "required": ["project_id", "lemma"],
             },
         },
         _handle_submit_lemma,
@@ -1113,8 +1118,8 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
             "name": "proof_submit_disproof",
             "description": (
                 "Submit a formal Lean 4 counterexample / disproof of the frozen Challenge.lean root theorem. "
-                "Writes src/Lemmas/Disproof.lean (which may `import Challenge` for definitions), runs `lake build`, "
-                "verifies the Lean kernel contradiction bridge `(_root_.<disproof_theorem>) (_root_.<target_theorem>) : False`, "
+                "Writes src/Lemmas/Disproof.lean (or reads module_path from disk when `code` is omitted; may `import Challenge` for definitions), "
+                "runs `lake build`, verifies the Lean kernel contradiction bridge `(_root_.<disproof_theorem>) (_root_.<target_theorem>) : False`, "
                 "and checks `#print axioms` allows ONLY standard axioms (zero sorryAx, zero native_decide). "
                 "On acceptance, marks the project formally `disproved` and completes the campaign."
             ),
@@ -1124,7 +1129,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                     "project_id": {"type": "string", "description": "Project slug."},
                     "code": {
                         "type": "string",
-                        "description": "Complete Lean 4 source for src/Lemmas/Disproof.lean proving the negation of the target theorem.",
+                        "description": "Complete Lean 4 source for src/Lemmas/Disproof.lean proving the negation of the target theorem (reads module_path from disk if omitted).",
                     },
                     "disproof_theorem": {
                         "type": "string",
@@ -1143,7 +1148,7 @@ TOOL_SPECS: list[tuple[str, dict[str, Any], Any]] = [
                         "description": "Optional relative path under src/ (default src/Lemmas/Disproof.lean).",
                     },
                 },
-                "required": ["project_id", "code", "disproof_theorem"],
+                "required": ["project_id", "disproof_theorem"],
             },
         },
         _handle_submit_disproof,
